@@ -119,6 +119,28 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         DefWindowProcW(hwnd, msg, wp, lp)
     }
 }
+fn tray_icon() -> HICON {
+    let png = include_bytes!("../resources/tray.png");
+    unsafe {
+        CreateIconFromResourceEx(
+            png.as_ptr(),
+            png.len() as u32,
+            TRUE,
+            0x0003_0000,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
+        )
+    }
+}
+
+#[test]
+fn loads_tray_icon() {
+    let icon = tray_icon();
+    assert!(!icon.is_null());
+    unsafe { DestroyIcon(icon) };
+}
+
 pub fn start() -> Option<Icon> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || unsafe {
@@ -153,8 +175,17 @@ pub fn start() -> Option<Icon> {
         let mut d = data(hwnd);
         d.uFlags = NIF_MESSAGE | NIF_ICON;
         d.uCallbackMessage = WM_APP;
-        d.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
-        if Shell_NotifyIconW(NIM_ADD, &d) == 0 {
+        let icon = tray_icon();
+        d.hIcon = if icon.is_null() {
+            LoadIconW(null_mut(), IDI_APPLICATION)
+        } else {
+            icon
+        };
+        let added = Shell_NotifyIconW(NIM_ADD, &d);
+        if !icon.is_null() {
+            DestroyIcon(icon);
+        }
+        if added == 0 {
             return;
         }
         if tx.send(hwnd as usize).is_err() {
