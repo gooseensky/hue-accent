@@ -52,7 +52,8 @@ Run `target\release\hue-accent.exe`. Core tests run on Linux too. Windows tests 
 ### VS Code on Windows
 
 Open the repository folder after installing stable MSVC Rust with rustup.
-The tasks use `%USERPROFILE%\.cargo\bin\cargo.exe` directly.
+The workspace adds `%USERPROFILE%\.cargo\bin` to PATH for new integrated terminals and shell tasks.
+If an existing terminal cannot find `cargo`, choose **Terminal → New Terminal**.
 Install the recommended rust-analyzer and Microsoft C/C++ extensions.
 
 - **Ctrl+Shift+B** builds the debug executable.
