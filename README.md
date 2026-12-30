@@ -70,3 +70,7 @@ Install the recommended rust-analyzer and Microsoft C/C++ extensions.
 - Use **Tasks → Run Task** from the Command Palette to run **Hue Accent: Run** or **Hue Accent: Test**.
 
 Debug builds share your saved pairing and control real lights. Confirming setup registers the debug executable at sign-in and starts a separate monitor. Stop that process before rebuilding or starting another monitor. For regular use, complete setup from the release executable in its permanent location.
+
+## License
+
+Hue Accent is licensed under the [MIT License](LICENSE).

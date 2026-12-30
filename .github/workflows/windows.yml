@@ -19,3 +19,4 @@ jobs:
           path: |
             target/release/hue-accent.exe
             README.md
+            LICENSE
