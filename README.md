@@ -49,6 +49,14 @@ Use Rust 1.91 or later with Windows build tools.
 
 Run `target\release\hue-accent.exe`. Core tests run on Linux too. Windows tests cover DPAPI and exclusive monitor locking. The loopback test uses a mock bridge. Test discovery, pairing, sign-in startup, tray controls and physical light behavior on your network.
 
+### Redeploy the Windows monitor
+
+For an existing installation at `%LOCALAPPDATA%\Programs\Hue Accent\hue-accent.exe` with a saved pairing, run this from the repository root.
+
+    cargo deploy
+
+Cargo builds the locked release before stopping the monitor. Deployment replaces the installed executable, starts it even if previously stopped, and checks its ready signal. If startup fails, deployment restores the previous executable and restarts it if it was running. Pairing, pause state and the sign-in entry stay unchanged. A running monitor can change real lights.
+
 ### VS Code on Windows
 
 Open the repository folder after installing stable MSVC Rust with rustup.

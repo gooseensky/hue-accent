@@ -4,6 +4,7 @@ use hue_accent::{
     hue::{Bridge, Client},
     sync,
 };
+use std::path::Path;
 use std::{
     env, fs, io, net::Ipv4Addr, os::windows::process::CommandExt, process::Command, thread::sleep,
     time::Duration,
@@ -88,7 +89,7 @@ fn setup() -> Result<()> {
             }
             "5" => {
                 stop()?;
-                return start();
+                return start(&env::current_exe()?);
             }
             "3" => {
                 stop()?;
@@ -148,28 +149,41 @@ fn setup() -> Result<()> {
     fs::rename("bridge.tmp", CONFIG)?;
     remove("paused")?;
     run.set_value("HueAccentRust", &format!("\"{}\" --monitor", exe.display()))?;
-    start()
+    start(&exe)
 }
 fn accent() -> Result<u32> {
     let k = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\Windows\DWM")?;
     Ok(k.get_value::<u32, _>("AccentColor")? & 0xffffff)
 }
 pub fn run() {
-    let background = env::args().nth(1).as_deref() == Some("--monitor");
+    let arg = env::args().nth(1);
+    let background = arg.as_deref() == Some("--monitor");
+    let deploying = arg.as_deref() == Some("--deploy");
     if background {
         unsafe {
             FreeConsole();
         }
     }
     let result = (|| -> Result<()> {
-        let dir =
-            std::path::PathBuf::from(env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?)
-                .join("HueAccentRust");
+        let local =
+            std::path::PathBuf::from(env::var_os("LOCALAPPDATA").context("Missing LOCALAPPDATA")?);
+        let dir = local.join("HueAccentRust");
         fs::create_dir_all(&dir)?;
         env::set_current_dir(dir)?;
-        if background { monitor() } else { setup() }
+        if deploying {
+            deploy(&local.join("Programs/Hue Accent/hue-accent.exe"))
+        } else if background {
+            monitor()
+        } else {
+            setup()
+        }
     })();
-    if background {
+    if deploying {
+        if let Err(e) = result {
+            eprintln!("Deploy failed: {e:#}");
+            std::process::exit(1);
+        }
+    } else if background {
         if let Err(e) = result {
             tray::error(&format!("Hue Accent stopped. {e:#}"));
         }
@@ -252,9 +266,94 @@ fn stop() -> Result<()> {
     }
     remove("stop")
 }
-fn start() -> Result<()> {
+fn deploy(installed: &Path) -> Result<()> {
+    let _setup_lock = fs::File::create("setup.lock")?;
+    _setup_lock
+        .try_lock()
+        .context("Setup or deployment is already running")?;
+    ensure!(
+        installed.is_file(),
+        "No installation at {}",
+        installed.display()
+    );
+    load().context("Check your saved pairing before deploying")?;
+    let source = env::current_exe()?;
+    ensure!(
+        source.canonicalize()? != installed.canonicalize()?,
+        "Run cargo deploy from the repository"
+    );
+    replace_monitor(
+        &source,
+        installed,
+        || {
+            let was_running = running()?;
+            stop()?;
+            Ok(was_running)
+        },
+        start,
+    )?;
+    println!(
+        "Deployed {} to {}",
+        env!("CARGO_PKG_VERSION"),
+        installed.display()
+    );
+    Ok(())
+}
+
+fn replace_monitor(
+    source: &Path,
+    installed: &Path,
+    stop_monitor: impl FnOnce() -> Result<bool>,
+    mut launch: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    let staged = installed.with_extension("exe.new");
+    let backup = installed.with_extension("exe.bak");
+    ensure!(
+        !backup.exists(),
+        "Previous backup still exists at {}",
+        backup.display()
+    );
+    fs::copy(source, &staged)?;
+    fs::copy(installed, &backup)?;
+    let mut restart = false;
+    let mut replaced = false;
+    let result = (|| -> Result<()> {
+        restart = stop_monitor()?;
+        // The lock is released just before Windows unmaps the executable.
+        for attempt in 0..=30 {
+            match fs::rename(&staged, installed) {
+                Ok(()) => break,
+                Err(e) if attempt < 30 && matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    sleep(Duration::from_millis(100));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        replaced = true;
+        launch(installed)
+    })();
+    if result.is_err() && replaced {
+        fs::rename(&backup, installed)
+            .with_context(|| format!("Restore failed. Backup at {}", backup.display()))?;
+    } else {
+        fs::remove_file(&backup)?;
+        if !replaced {
+            fs::remove_file(&staged)?;
+        }
+    }
+    if let Err(error) = result {
+        if restart {
+            launch(installed)
+                .with_context(|| format!("Deploy failed ({error:#}) and restart failed"))?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn start(exe: &Path) -> Result<()> {
     remove("ready")?;
-    let mut child = Command::new(env::current_exe()?)
+    let mut child = Command::new(exe)
         .arg("--monitor")
         .creation_flags(0x08000000)
         .spawn()?;
@@ -266,6 +365,8 @@ fn start() -> Result<()> {
         }
         sleep(Duration::from_millis(100));
     }
+    child.kill()?;
+    child.wait()?;
     anyhow::bail!("Could not confirm startup. Reopen for status.")
 }
 
@@ -438,6 +539,42 @@ fn monitor() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deployment_and_rollback() -> Result<()> {
+        let dir = env::temp_dir().join(format!("hue-deploy-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let source = dir.join("build.exe");
+        let installed = dir.join("installed.exe");
+        fs::write(&source, b"new")?;
+        fs::write(&installed, b"old")?;
+        let mut launches = Vec::new();
+        let result = replace_monitor(
+            &source,
+            &installed,
+            || Ok(true),
+            |path| {
+                let bytes = fs::read(path)?;
+                launches.push(bytes.clone());
+                ensure!(bytes != b"new", "Simulated startup failure");
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(launches, [b"new", b"old"]);
+        assert_eq!(fs::read(&installed)?, b"old");
+        replace_monitor(
+            &source,
+            &installed,
+            || Ok(true),
+            |path| {
+                assert_eq!(fs::read(path)?, b"new");
+                Ok(())
+            },
+        )?;
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
     #[test]
     fn encrypted_settings_round_trip() -> Result<()> {
         let plain = b"temporary test key".to_vec();
