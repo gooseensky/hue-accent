@@ -46,3 +46,16 @@ Use Rust 1.91 or later with Windows build tools.
     cargo build --release --locked
 
 Run `target\release\hue-accent.exe`. Core tests run on Linux too. Windows tests cover DPAPI and exclusive monitor locking. The loopback test uses a mock bridge. Test discovery, pairing, sign-in startup, tray controls and physical light behavior on your network.
+
+### VS Code on Windows
+
+Open the repository folder after installing stable MSVC Rust with rustup.
+The tasks use `%USERPROFILE%\.cargo\bin\cargo.exe` directly.
+Install the recommended rust-analyzer and Microsoft C/C++ extensions.
+
+- **Ctrl+Shift+B** builds the debug executable.
+- **F5** starts debugging the selected configuration. **Ctrl+F5** runs it without debugging. Both build first.
+- Choose **Hue Accent: Setup** for interactive prompts in the terminal. Choose **Hue Accent: Monitor** to debug the background loop directly after pairing.
+- Use **Tasks → Run Task** from the Command Palette to run **Hue Accent: Run** or **Hue Accent: Test**.
+
+Debug builds share your saved pairing and control real lights. Confirming setup registers the debug executable at sign-in and starts a separate monitor. Stop that process before rebuilding or starting another monitor. For regular use, complete setup from the release executable in its permanent location.

@@ -1,0 +1,29 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Hue Accent: Build",
+            "type": "process",
+            "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
+            "args": ["build", "--locked", "--target-dir", "target"],
+            "group": { "kind": "build", "isDefault": true },
+            "problemMatcher": "$rustc"
+        },
+        {
+            "label": "Hue Accent: Run",
+            "type": "process",
+            "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
+            "args": ["run", "--locked", "--target-dir", "target"],
+            "presentation": { "focus": true },
+            "problemMatcher": "$rustc"
+        },
+        {
+            "label": "Hue Accent: Test",
+            "type": "process",
+            "command": "${env:USERPROFILE}\\.cargo\\bin\\cargo.exe",
+            "args": ["test", "--locked", "--target-dir", "target"],
+            "group": { "kind": "test", "isDefault": true },
+            "problemMatcher": "$rustc"
+        }
+    ]
+}
