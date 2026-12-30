@@ -1,10 +1,14 @@
+use crate::tray;
 use anyhow::{Context, Result, ensure};
-use hue_accent::{Bridge, sync};
-use serde_json::json;
+use hue_accent::{
+    hue::{Bridge, Client},
+    sync,
+};
 use std::{
     env, fs, io, net::Ipv4Addr, os::windows::process::CommandExt, process::Command, thread::sleep,
     time::Duration,
 };
+use std::{sync::mpsc, time::Instant};
 use windows_sys::Win32::{
     Foundation::LocalFree, Security::Cryptography::*, System::Console::FreeConsole,
 };
@@ -61,51 +65,62 @@ fn ask(prompt: &str) -> Result<String> {
 fn setup() -> Result<()> {
     let (run, _) = RegKey::predef(HKEY_CURRENT_USER)
         .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
+    let _setup_lock = fs::File::create("setup.lock")?;
+    _setup_lock.try_lock().context("Setup is already open")?;
     let mut pair = true;
     if fs::exists(CONFIG)? {
-        println!("{}", fs::read_to_string("status.txt").unwrap_or_default());
-        match ask("1 Choose lights or resume   2 Pair again   3 Stop and forget   Enter Exit")?
-            .as_str()
-        {
+        println!(
+            "{}",
+            if running()? {
+                fs::read_to_string("status.txt").unwrap_or_default()
+            } else {
+                "Monitor stopped".into()
+            }
+        );
+        let menu = "1  Choose lights\n2  Pair again\n3  Stop and forget\n4  Pause or resume\n5  Restart monitor\nEnter  Exit";
+        match ask(menu)?.as_str() {
             "1" => pair = false,
             "2" => {}
+            "4" => {
+                ensure!(running()?, "Monitor stopped. Use option 5.");
+                toggle()?;
+                return Ok(());
+            }
+            "5" => {
+                stop()?;
+                return start();
+            }
             "3" => {
-                if let Err(e) = run.delete_value("HueAccentRust") {
-                    if e.kind() != io::ErrorKind::NotFound {
-                        return Err(e.into());
-                    }
+                stop()?;
+                if let Err(e) = run.delete_value("HueAccentRust")
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
                 }
                 fs::remove_file(CONFIG)?;
-                println!("Sync will stop after the current check.");
+                for path in ["paused", "bridge.tmp", "ready", "status.txt", "quit"] {
+                    remove(path)?;
+                }
+                println!("Stopped and removed local pairing.");
                 return Ok(());
             }
             _ => return Ok(()),
         }
     }
     let mut bridge = if pair {
-        let ip: Ipv4Addr =
-            ask("On a trusted network, enter the Hue Bridge IPv4 address")?.parse()?;
-        ensure!(ip.is_private(), "Expected a private IPv4 address");
-        let mut b = Bridge {
-            ip,
-            cert: vec![],
-            key: String::new(),
-            ids: vec![],
-        };
-        ask("Press the bridge button, then press Enter within 30 seconds.")?;
-        let r = b.request("POST", "/api", json!({"devicetype":"HueAccent#Windows"}))?;
-        b.key = r[0]["success"]["username"]
-            .as_str()
-            .context("Pairing failed. Check the bridge button and try again.")?
-            .into();
-        b
+        let ip = discover()?;
+        ensure!(ip.is_private(), "Expected private IPv4 address");
+        ask(&format!(
+            "Verify {ip} in the Hue app. Press the bridge button, then Enter within 30 seconds."
+        ))?;
+        Client::pair(ip)?
     } else {
         load()?
     };
-    let lights = bridge.lights()?;
+    let lights = Client::new(&bridge)?.lights()?;
     ensure!(!lights.is_empty(), "No color lights found");
     for (i, l) in lights.iter().enumerate() {
-        println!("{}  {}", i + 1, l["metadata"]["name"])
+        println!("{}  {}", i + 1, l.metadata.name)
     }
     let answer = ask("Enter light numbers separated by commas or all")?;
     let indices: Vec<usize> = if answer.eq_ignore_ascii_case("all") {
@@ -119,9 +134,7 @@ fn setup() -> Result<()> {
     bridge.ids.clear();
     for i in indices {
         ensure!((1..=lights.len()).contains(&i), "Invalid number");
-        bridge
-            .ids
-            .push(lights[i - 1]["id"].as_str().context("Missing ID")?.into())
+        bridge.ids.push(lights[i - 1].id.clone())
     }
     bridge.ids.sort();
     bridge.ids.dedup();
@@ -131,51 +144,15 @@ fn setup() -> Result<()> {
     }
     let exe = env::current_exe()?;
     fs::write("bridge.tmp", protect(serde_json::to_vec(&bridge)?, true)?)?;
+    stop()?;
     fs::rename("bridge.tmp", CONFIG)?;
+    remove("paused")?;
     run.set_value("HueAccentRust", &format!("\"{}\" --monitor", exe.display()))?;
-    Command::new(exe)
-        .arg("--monitor")
-        .creation_flags(0x08000000)
-        .spawn()?;
-    println!("Enabled. Open again for status or to stop.");
-    Ok(())
+    start()
 }
 fn accent() -> Result<u32> {
     let k = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\Windows\DWM")?;
     Ok(k.get_value::<u32, _>("AccentColor")? & 0xffffff)
-}
-fn monitor() -> Result<()> {
-    let lock = fs::File::create("monitor.lock")?;
-    if lock.try_lock().is_err() {
-        return Ok(());
-    }
-    let mut last = Default::default();
-    let mut previous = Vec::new();
-    while fs::exists(CONFIG)? {
-        let mut check = || -> Result<String> {
-            let data = fs::read(CONFIG)?;
-            if data != previous {
-                last = std::collections::HashMap::new();
-                previous = data
-            }
-            let mut b: Bridge = serde_json::from_slice(&protect(previous.clone(), false)?)?;
-            let rgb = accent()?;
-            let lights = b.lights()?;
-            sync(&lights, &b.ids.clone(), &mut last, rgb, |id, p| {
-                let result = b.request("PUT", &format!("/clip/v2/resource/light/{id}"), p);
-                sleep(Duration::from_millis(110));
-                result.map(|_| ())
-            })?;
-            let [r, g, b, _] = rgb.to_le_bytes();
-            Ok(format!(
-                "Monitoring #{r:02X}{g:02X}{b:02X} | {} lights on",
-                last.len()
-            ))
-        };
-        fs::write("status.txt", check().unwrap_or_else(|e| format!("{e:#}")))?;
-        sleep(Duration::from_secs(4))
-    }
-    Ok(())
 }
 pub fn run() {
     let background = env::args().nth(1).as_deref() == Some("--monitor");
@@ -192,10 +169,294 @@ pub fn run() {
         env::set_current_dir(dir)?;
         if background { monitor() } else { setup() }
     })();
-    if !background {
+    if background {
+        if let Err(e) = result {
+            tray::error(&format!("Hue Accent stopped. {e:#}"));
+        }
+    } else {
         if let Err(e) = result {
             println!("Error: {e:#}")
         }
         let _ = ask("Press Enter to close.");
+    }
+}
+
+fn discover() -> Result<Ipv4Addr> {
+    println!("Searching for Hue Bridges on your local network...");
+    let mut found = std::collections::BTreeSet::new();
+    if let Ok(service) = mdns_sd::ServiceDaemon::new() {
+        if let Ok(events) = service.browse("_hue._tcp.local.") {
+            let end = Instant::now() + Duration::from_secs(3);
+            while let Ok(event) = events.recv_timeout(end.saturating_duration_since(Instant::now()))
+            {
+                if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
+                    found.extend(
+                        info.get_addresses_v4()
+                            .into_iter()
+                            .copied()
+                            .filter(Ipv4Addr::is_private),
+                    );
+                }
+            }
+        }
+        let _ = service.shutdown();
+    }
+    for (i, ip) in found.iter().enumerate() {
+        println!("{}  {ip}", i + 1)
+    }
+    let input = ask("Enter a bridge number or its IPv4 address")?;
+    if let Ok(i) = input.parse::<usize>() {
+        return found
+            .into_iter()
+            .nth(i.checked_sub(1).context("Invalid number")?)
+            .context("Invalid number");
+    }
+    Ok(input.parse()?)
+}
+fn remove(path: &str) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+pub fn toggle() -> Result<()> {
+    if fs::exists("paused")? {
+        remove("paused")
+    } else {
+        fs::write("paused", b"")?;
+        Ok(())
+    }
+}
+fn running() -> Result<bool> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open("monitor.lock")?;
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+fn stop() -> Result<()> {
+    if running()? {
+        fs::write("stop", b"")?;
+        for _ in 0..200 {
+            if !running()? {
+                break;
+            }
+            sleep(Duration::from_millis(100))
+        }
+        ensure!(!running()?, "Monitor is still stopping. Try again shortly.");
+    }
+    remove("stop")
+}
+fn start() -> Result<()> {
+    remove("ready")?;
+    let mut child = Command::new(env::current_exe()?)
+        .arg("--monitor")
+        .creation_flags(0x08000000)
+        .spawn()?;
+    for _ in 0..100 {
+        ensure!(child.try_wait()?.is_none(), "Monitor exited during startup");
+        if fs::read_to_string("ready").ok() == Some(child.id().to_string()) && running()? {
+            println!("Monitor running. Open Hue Accent for live status.");
+            return Ok(());
+        }
+        sleep(Duration::from_millis(100));
+    }
+    anyhow::bail!("Could not confirm startup. Reopen for status.")
+}
+
+enum Event {
+    Connected,
+    Disconnected,
+    Power(String),
+    Accent,
+}
+fn watch(client: Client, tx: mpsc::Sender<Event>) {
+    let registry = tx.clone();
+    std::thread::spawn(move || {
+        use windows_sys::Win32::System::Registry::{
+            REG_NOTIFY_CHANGE_LAST_SET, RegNotifyChangeKeyValue,
+        };
+        if let Ok(key) =
+            RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\Windows\DWM")
+        {
+            while unsafe {
+                RegNotifyChangeKeyValue(
+                    key.raw_handle() as _,
+                    0,
+                    REG_NOTIFY_CHANGE_LAST_SET,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } == 0
+            {
+                if registry.send(Event::Accent).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        let mut delay = 2;
+        loop {
+            let _ = client.events(|id| {
+                if id.is_none() {
+                    delay = 2
+                }
+                tx.send(id.map_or(Event::Connected, Event::Power))?;
+                Ok(())
+            });
+            if tx.send(Event::Disconnected).is_err() {
+                break;
+            }
+            sleep(Duration::from_secs(delay));
+            delay = (delay * 2).min(60);
+        }
+    });
+}
+fn stopping() -> Result<bool> {
+    Ok(fs::exists("quit")? || fs::exists("stop")? || !fs::exists(CONFIG)?)
+}
+fn monitor() -> Result<()> {
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open("monitor.lock")?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    remove("quit")?;
+    remove("stop")?;
+    let b = load()?;
+    let client = Client::new(&b)?;
+    let (tx, rx) = mpsc::channel();
+    watch(client.clone(), tx);
+    let mut rgb = accent()?;
+    let mut last = std::collections::HashMap::new();
+    let mut connected = false;
+    let mut paused = false;
+    let mut next = Instant::now();
+    let mut fallback = next + Duration::from_secs(10);
+    let mut retry = 2;
+    let mut status = String::new();
+    let mut message = String::from("Starting");
+    let tray = tray::start();
+    fs::write("status.txt", &message)?;
+    fs::write("ready", std::process::id().to_string())?;
+    while !stopping()? {
+        let now = Instant::now();
+        let mut changed = now >= fallback;
+        for event in rx.try_iter().take(256) {
+            match event {
+                Event::Accent => changed = true,
+                Event::Power(id) if b.ids.contains(&id) => {
+                    last.remove(&id);
+                    next = now
+                }
+                Event::Connected => {
+                    connected = true;
+                    next = now
+                }
+                Event::Disconnected => {
+                    connected = false;
+                    next = next.min(now + Duration::from_secs(10))
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            fallback = now + Duration::from_secs(10);
+            if let Ok(new) = accent()
+                && new != rgb
+            {
+                rgb = new;
+                next = now;
+            }
+        }
+        if paused != fs::exists("paused")? {
+            paused = !paused;
+            last.clear();
+            next = now;
+            if paused {
+                message = "Paused".into()
+            }
+        }
+        if !paused && now >= next {
+            let check = (|| -> Result<()> {
+                rgb = accent()?;
+                let lights = client.lights().inspect_err(|_| last.clear())?;
+                sync(&lights, &b.ids, &mut last, rgb, |id, p| {
+                    ensure!(!stopping()? && !fs::exists("paused")?, "Stopping or paused");
+                    let result = client.set(id, p);
+                    sleep(Duration::from_millis(110));
+                    result
+                })
+            })();
+            let delay = match check {
+                Ok(()) => {
+                    let [r, g, blue, _] = rgb.to_le_bytes();
+                    message = format!(
+                        "#{r:02X}{g:02X}{blue:02X} | {} lights on | {}",
+                        last.len(),
+                        if connected { "live" } else { "polling" }
+                    );
+                    retry = 2;
+                    if connected { 120 } else { 10 }
+                }
+                Err(e) => {
+                    let seconds = retry;
+                    retry = (retry * 2).min(60);
+                    message = format!("Retry in {seconds}s: {e:#}");
+                    seconds
+                }
+            };
+            next = Instant::now() + Duration::from_secs(delay);
+        }
+        if message != status {
+            fs::write("status.txt", &message)?;
+            if let Some(icon) = &tray {
+                icon.update(&message)
+            }
+            status = message.clone();
+        }
+        sleep(Duration::from_millis(350))
+    }
+    remove("ready")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn encrypted_settings_round_trip() -> Result<()> {
+        let plain = b"temporary test key".to_vec();
+        let encrypted = protect(plain.clone(), true)?;
+        assert_ne!(encrypted, plain);
+        assert_eq!(protect(encrypted, false)?, plain);
+        Ok(())
+    }
+    #[test]
+    fn single_monitor_lock() -> Result<()> {
+        let path = env::temp_dir().join(format!("hue-accent-{}.lock", std::process::id()));
+        let first = fs::File::create_new(&path)?;
+        first.try_lock()?;
+        let second = fs::OpenOptions::new().write(true).open(&path)?;
+        assert!(matches!(
+            second.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(first);
+        second.try_lock()?;
+        drop(second);
+        fs::remove_file(path)?;
+        Ok(())
     }
 }

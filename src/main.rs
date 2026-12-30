@@ -1,6 +1,8 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 fn main() {
     app::run()
 }

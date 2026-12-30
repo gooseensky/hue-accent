@@ -1,27 +1,48 @@
 # Hue Accent
 
-Sync color-capable Philips Hue lights with the Windows 10/11 accent color over the local network. Requires a Hue Bridge with API v2.
+Hue Accent matches selected Philips Hue lights to the Windows accent color. It changes only color and leaves power and brightness alone.
 
-## Setup
+Requires Windows 10 or 11 x64, a Hue Bridge with API v2, and color-capable lights on the same local network.
 
-1. Keep hue-accent.exe in a permanent folder and open it. Use a trusted network. Find the bridge IPv4 address in the Hue app under Settings → Bridges or in your router's device list.
-2. Enter that address, press the bridge button and press Enter within 30 seconds.
-3. Choose light numbers such as 1,3 or enter all. Confirm with y to start now and register the program at sign-in for your Windows account.
-4. Turn on a selected light and change Settings → Personalization → Colors → Accent color. Allow a few seconds.
+## Getting started
 
-The monitor reads the DWM AccentColor value and polls lights four seconds after each check. It sends only color when the accent changes, the monitor starts or a selected bulb is observed turning on. Manual scenes persist between those events. Bulb gamut limits the match. Black maps to neutral white. Brightness and power stay unchanged.
+1. Keep `hue-accent.exe` in a permanent folder and open it. To build it yourself, see Development below.
+2. Select a discovered bridge or enter its private IPv4 address. Confirm the address in the Hue app under Settings → Bridges. Pair only on a trusted network.
+3. Press the bridge button, then press Enter within 30 seconds.
+4. Choose light numbers such as `1,3` or enter `all`. Confirm with `y` to start now and at sign-in.
+5. Turn on a selected light and change **Settings → Personalization → Colors → Accent color**. Hover over the tray icon for status.
 
-## Privacy and removal
+If upgrading from 0.1, end the old hue-accent.exe monitor in Task Manager before replacing the executable at the same path. Open the new version and select 5 to restart with the saved pairing.
 
-Initial pairing trusts the supplied local address. Subsequent HTTPS requests check the saved bridge certificate before sending credentials. Windows DPAPI encrypts settings under %LOCALAPPDATA%\HueAccentRust. Reopen for the latest status, to reselect lights (1), or to pair again after a certificate or address change (2).
+## Controls
 
-Choose 3 to delete local pairing and the HueAccentRust entry in the current user's Run registry key. After the current check finishes you can delete the executable and settings folder. Revoke the bridge authorization separately if desired.
+Click the tray icon for settings. Right-click to pause, resume or quit until the next sign-in. Pause survives a restart. If the icon is hidden, open the executable directly.
+
+| Option | Action |
+| --- | --- |
+| 1 | Choose lights again and enable sync |
+| 2 | Pair a bridge again, including after an IP or certificate change |
+| 3 | Stop, remove sign-in startup and forget the local pairing |
+| 4 | Pause or resume without changing settings |
+| 5 | Restart the monitor |
+
+## How sync works
+
+Windows registry notifications trigger accent checks. Hue power events trigger a refresh when selected lights turn on or off. Live mode also checks the bridge every two minutes. If the event stream disconnects, polling continues every ten seconds while the app reconnects. Failed requests retry with delays up to one minute.
+
+Manual color changes normally last until the accent changes, the light cycles off and on, or sync resumes or restarts. Recovery after a failed bridge read can also reapply the accent. Color matching depends on the bulb's gamut. Black maps to neutral white at the existing brightness.
+
+## Privacy and troubleshooting
+
+Discovery uses local mDNS. The first connection trusts the address you verify. Subsequent HTTPS requests check the saved certificate before sending the app key. Windows DPAPI encrypts settings under `%LOCALAPPDATA%\HueAccentRust`. The current user's Run registry key holds the startup command.
+
+If discovery finds nothing, enter the bridge address manually. If the certificate changes, verify the address before pairing again. For removal, select 3, delete the program and settings folder, and revoke bridge authorization separately if desired.
 
 ## Development
 
-Use stable Rust 1.91 or later with Windows build tools.
+Use Rust 1.91 or later with Windows build tools.
 
     cargo test --locked
     cargo build --release --locked
 
-Run target\release\hue-accent.exe. Core tests also run on Linux.
+Run `target\release\hue-accent.exe`. Core tests run on Linux too. Windows tests cover DPAPI and exclusive monitor locking. The loopback test uses a mock bridge. Test discovery, pairing, sign-in startup, tray controls and physical light behavior on your network.
