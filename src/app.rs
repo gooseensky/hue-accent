@@ -272,7 +272,7 @@ fn start() -> Result<()> {
 enum Event {
     Connected,
     Disconnected,
-    Power(String),
+    LightChanged(String),
     Accent,
 }
 fn watch(client: Client, tx: mpsc::Sender<Event>) {
@@ -307,7 +307,7 @@ fn watch(client: Client, tx: mpsc::Sender<Event>) {
                 if id.is_none() {
                     delay = 2
                 }
-                tx.send(id.map_or(Event::Connected, Event::Power))?;
+                tx.send(id.map_or(Event::Connected, Event::LightChanged))?;
                 Ok(())
             });
             if tx.send(Event::Disconnected).is_err() {
@@ -356,7 +356,7 @@ fn monitor() -> Result<()> {
         for event in rx.try_iter().take(256) {
             match event {
                 Event::Accent => changed = true,
-                Event::Power(id) if b.ids.contains(&id) => {
+                Event::LightChanged(id) if b.ids.contains(&id) => {
                     last.remove(&id);
                     next = now
                 }
@@ -389,7 +389,7 @@ fn monitor() -> Result<()> {
             }
         }
         if !paused && now >= next {
-            let check = (|| -> Result<()> {
+            let check = (|| -> Result<usize> {
                 rgb = accent()?;
                 let lights = client.lights().inspect_err(|_| last.clear())?;
                 sync(&lights, &b.ids, &mut last, rgb, |id, p| {
@@ -400,15 +400,18 @@ fn monitor() -> Result<()> {
                 })
             })();
             let delay = match check {
-                Ok(()) => {
+                Ok(streaming) => {
                     let [r, g, blue, _] = rgb.to_le_bytes();
                     message = format!(
-                        "#{r:02X}{g:02X}{blue:02X} | {} lights on | {}",
+                        "#{r:02X}{g:02X}{blue:02X} | {} synced | {}",
                         last.len(),
                         if connected { "live" } else { "polling" }
                     );
+                    if streaming > 0 {
+                        message.push_str(&format!(" | Entertainment sync active ({streaming})"));
+                    }
                     retry = 2;
-                    if connected { 120 } else { 10 }
+                    if connected && streaming == 0 { 120 } else { 10 }
                 }
                 Err(e) => {
                     let seconds = retry;

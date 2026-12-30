@@ -18,6 +18,7 @@ pub struct Bridge {
 #[derive(Deserialize)]
 pub struct Light {
     pub id: String,
+    pub mode: Option<String>,
     pub metadata: Metadata,
     pub on: Power,
     pub color: Color,
@@ -197,19 +198,19 @@ impl Client {
             let n = (&mut reader).take(1048576).read_line(&mut line)?;
             ensure!(n > 0 && n < 1048576, "Event stream interrupted");
             if let Some(data) = line.strip_prefix("data:") {
-                for id in power_events(data)? {
+                for id in light_events(data)? {
                     notify(Some(id))?;
                 }
             }
         }
     }
 }
-fn power_events(data: &str) -> Result<Vec<String>> {
+fn light_events(data: &str) -> Result<Vec<String>> {
     let events: Vec<Value> = serde_json::from_str(data)?;
     Ok(events
         .iter()
         .flat_map(|e| e["data"].as_array().into_iter().flatten())
-        .filter(|v| v["type"] == "light" && v["on"]["on"].is_boolean())
+        .filter(|v| v["type"] == "light" && (v["on"]["on"].is_boolean() || v["mode"].is_string()))
         .filter_map(|v| v["id"].as_str().map(String::from))
         .collect())
 }
@@ -237,7 +238,13 @@ mod tests {
     }
     #[test]
     fn ignore_color_echoes() {
-        assert_eq!(power_events(r#"[{"data":[{"type":"light","id":"a","color":{}},{"type":"light","id":"b","on":{"on":false}}]}]"#).unwrap(),["b"]);
+        let data = r#"[{"data":[
+            {"type":"light","id":"a","color":{}},
+            {"type":"light","id":"b","on":{"on":false}},
+            {"type":"light","id":"c","mode":"streaming"},
+            {"type":"light","id":"d","mode":"normal"}
+        ]}]"#;
+        assert_eq!(light_events(data).unwrap(), ["b", "c", "d"]);
     }
 }
 

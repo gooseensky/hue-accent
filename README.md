@@ -28,7 +28,9 @@ Click the tray icon for settings. Right-click to pause, resume or quit until the
 
 ## How sync works
 
-Windows registry notifications trigger accent checks. Hue power events trigger a refresh when selected lights turn on or off. Live mode also checks the bridge every two minutes. If the event stream disconnects, polling continues every ten seconds while the app reconnects. Failed requests retry with delays up to one minute.
+During Hue Sync video, game or music sessions, Hue Accent skips selected lights the bridge reports as streaming. The tray tooltip shows how many are streaming. Other selected lights continue following Windows. When streaming ends, Hue Accent reapplies the current accent to those lights, waiting until they turn on if needed. Manual pause still takes priority.
+
+Windows registry notifications trigger accent checks. Hue power and mode events trigger a refresh for selected lights. Live mode also checks the bridge every two minutes, or every ten seconds while streaming is detected or the event stream is disconnected. Failed requests retry with delays up to one minute.
 
 Manual color changes normally last until the accent changes, the light cycles off and on, or sync resumes or restarts. Recovery after a failed bridge read can also reapply the accent. Color matching depends on the bulb's gamut. Black maps to neutral white at the existing brightness.
 
