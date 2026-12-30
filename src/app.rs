@@ -375,30 +375,77 @@ enum Event {
     Disconnected,
     LightChanged(String),
     Accent,
+    Controls,
+    WatchFailed,
+}
+fn watch_windows(dir: &Path, tx: &mpsc::Sender<Event>) -> Result<()> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+        Storage::FileSystem::*,
+        System::{
+            Registry::{REG_NOTIFY_CHANGE_LAST_SET, RegNotifyChangeKeyValue},
+            Threading::*,
+        },
+    };
+    struct Changes(HANDLE);
+    impl Drop for Changes {
+        fn drop(&mut self) {
+            unsafe {
+                FindCloseChangeNotification(self.0);
+            }
+        }
+    }
+
+    let path: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let raw =
+        unsafe { FindFirstChangeNotificationW(path.as_ptr(), 0, FILE_NOTIFY_CHANGE_FILE_NAME) };
+    ensure!(raw != INVALID_HANDLE_VALUE, "Cannot watch monitor controls");
+    let changes = Changes(raw);
+    // Close the gap between the monitor's initial flag check and watcher startup.
+    tx.send(Event::Controls)?;
+    let raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    ensure!(!raw.is_null(), "Cannot create accent event");
+    let accent_event = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let key = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\Windows\DWM")?;
+    let handles = [changes.0, accent_event.as_raw_handle()];
+    let arm = || unsafe {
+        RegNotifyChangeKeyValue(
+            key.raw_handle() as _,
+            0,
+            REG_NOTIFY_CHANGE_LAST_SET,
+            handles[1],
+            1,
+        )
+    };
+    ensure!(arm() == 0, "Cannot watch accent color");
+    tx.send(Event::Accent)?;
+    loop {
+        // Re-arm before notifying so changes during the refresh aren't lost.
+        match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
+            WAIT_OBJECT_0 => {
+                ensure!(
+                    unsafe { FindNextChangeNotification(changes.0) } != 0,
+                    "Control watch failed"
+                );
+                tx.send(Event::Controls)?;
+            }
+            n if n == WAIT_OBJECT_0 + 1 => {
+                ensure!(arm() == 0, "Accent watch failed");
+                tx.send(Event::Accent)?;
+            }
+            _ => return Err(io::Error::last_os_error().into()),
+        }
+    }
 }
 fn watch(client: Client, tx: mpsc::Sender<Event>) {
-    let registry = tx.clone();
+    let windows = tx.clone();
     std::thread::spawn(move || {
-        use windows_sys::Win32::System::Registry::{
-            REG_NOTIFY_CHANGE_LAST_SET, RegNotifyChangeKeyValue,
-        };
-        if let Ok(key) =
-            RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Microsoft\Windows\DWM")
-        {
-            while unsafe {
-                RegNotifyChangeKeyValue(
-                    key.raw_handle() as _,
-                    0,
-                    REG_NOTIFY_CHANGE_LAST_SET,
-                    std::ptr::null_mut(),
-                    0,
-                )
-            } == 0
-            {
-                if registry.send(Event::Accent).is_err() {
-                    break;
-                }
-            }
+        if watch_windows(Path::new("."), &windows).is_err() {
+            let _ = windows.send(Event::WatchFailed);
         }
     });
     std::thread::spawn(move || {
@@ -448,14 +495,17 @@ fn monitor() -> Result<()> {
     let mut retry = 2;
     let mut status = String::new();
     let mut message = String::from("Starting");
+    let mut pending = None;
+    let mut watch_failed = false;
     let tray = tray::start();
     fs::write("status.txt", &message)?;
     fs::write("ready", std::process::id().to_string())?;
     while !stopping()? {
         let now = Instant::now();
         let mut changed = now >= fallback;
-        for event in rx.try_iter().take(256) {
+        for event in pending.take().into_iter().chain(rx.try_iter()).take(256) {
             match event {
+                Event::WatchFailed => watch_failed = true,
                 Event::Accent => changed = true,
                 Event::LightChanged(id) if b.ids.contains(&id) => {
                     last.remove(&id);
@@ -530,7 +580,15 @@ fn monitor() -> Result<()> {
             }
             status = message.clone();
         }
-        sleep(Duration::from_millis(350))
+        let mut deadline = if paused { fallback } else { fallback.min(next) };
+        if watch_failed {
+            deadline = deadline.min(Instant::now() + Duration::from_secs(1));
+        }
+        pending = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(event) => Some(event),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(e) => return Err(e.into()),
+        };
     }
     remove("ready")?;
     Ok(())
@@ -539,6 +597,38 @@ fn monitor() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_notifications() -> Result<()> {
+        let dir = env::temp_dir().join(format!("hue-controls-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let path = dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let watcher = std::thread::spawn(move || watch_windows(&path, &tx));
+        let wait_control = || -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if matches!(
+                    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))?,
+                    Event::Controls
+                ) {
+                    return Ok(());
+                }
+            }
+        };
+        wait_control()?;
+        let paused = dir.join("paused");
+        fs::write(&paused, b"")?;
+        wait_control()?;
+        fs::remove_file(paused)?;
+        wait_control()?;
+        fs::write(dir.join("stop"), b"")?;
+        wait_control()?;
+        drop(rx);
+        fs::write(dir.join("quit"), b"")?;
+        assert!(watcher.join().unwrap().is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
     #[test]
     fn deployment_and_rollback() -> Result<()> {
         let dir = env::temp_dir().join(format!("hue-deploy-{}", std::process::id()));
